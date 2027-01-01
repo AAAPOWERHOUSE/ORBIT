@@ -26,7 +26,7 @@ if [[ "$name" == OrbitChecks ]]; then
     plutil -replace CFBundleDisplayName -string OrbitChecks "$app/Contents/Info.plist"
     plutil -replace CFBundleName -string OrbitChecks "$app/Contents/Info.plist"
 fi
-codesign --force --sign - "$app"
+codesign --force --options runtime --sign - "$app"
 codesign --verify --deep --strict "$app"
 echo "Built $app"
 if [[ "${1:-}" == --open ]]; then open "$app"; fi

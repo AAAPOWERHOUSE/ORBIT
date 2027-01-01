@@ -1,7 +1,5 @@
 import Cocoa
-import CoreAudio
 import SwiftUI
-import WebKit
 
 final class MiniPanel: NSPanel {
   override var canBecomeKey: Bool { true }
@@ -18,18 +16,16 @@ final class Orbit: NSObject, NSApplicationDelegate, NSWindowDelegate {
     contentRect: NSRect(x: 0, y: 0, width: 1060, height: 720),
     styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
   let wave = Waveform()
-  var searchShortcut: SearchShortcut?
   var scrollMonitor: Any?
   var pendingVolume = 0.0
   var flush: DispatchWorkItem?
   var showingOptions = false
-  var hotkeys: Any?
+  var keyMonitor: Any?
   var externalClicks: Any?
   var localClicks: Any?
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     NSApp.appearance = NSAppearance(named: .darkAqua)
-    searchShortcut = SearchShortcut { [weak self] in self?.quickSearch() }
     installMenus()
     item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     if let button = item.button {
@@ -55,7 +51,6 @@ final class Orbit: NSObject, NSApplicationDelegate, NSWindowDelegate {
     browser.title = "Orbit  •  YouTube Music"
     browser.isReleasedWhenClosed = false
     browser.minSize = NSSize(width: 720, height: 480)
-    browser.backgroundColor = NSColor(red: 0.05, green: 0.044, blue: 0.092, alpha: 1)
     browser.contentView = NSHostingView(rootView: Browser(player: player))
     browser.center()
     browser.setFrameAutosaveName("OrbitMusic")
@@ -68,7 +63,7 @@ final class Orbit: NSObject, NSApplicationDelegate, NSWindowDelegate {
       let onIcon = event.window === self.item.button?.window
       let onArt =
         event.window === self.panel
-        && NSRect(x: 74, y: 96, width: 212, height: 212).contains(event.locationInWindow)
+        && self.player.artworkFrame.contains(event.locationInWindow)
       guard onIcon || onArt else { return event }
       self.scroll(event)
       return nil
@@ -84,47 +79,16 @@ final class Orbit: NSObject, NSApplicationDelegate, NSWindowDelegate {
       self?.dismissIfOutside(event)
       return event
     }
-    hotkeys = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+    keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
       guard let self = self else { return event }
-      let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
-      if let shortcut = self.searchShortcut, shortcut.available, mods == shortcut.modifiers,
-        event.charactersIgnoringModifiers?.lowercased() == shortcut.key
+      if self.panel.isKeyWindow
+        && event.modifierFlags.intersection([.command, .option, .control, .shift]).isEmpty
       {
-        if !event.isARepeat { self.quickSearch() }
-        return nil
-      }
-      if mods == .command {
-        switch event.charactersIgnoringModifiers {
-        case "f" where self.panel.isKeyWindow:
-          self.player.searching = true
-          return nil
-        case "[" where self.browser.isKeyWindow:
-          self.player.web.goBack()
-          return nil
-        case "]" where self.browser.isKeyWindow:
-          self.player.web.goForward()
-          return nil
-        case "w":
-          self.closeCurrent()
-          return nil
-        case "r" where self.browser.isKeyWindow:
-          self.player.reload()
-          return nil
-        case "m":
-          self.small()
-          return nil
-        case "b":
-          self.player.browse()
-          return nil
-        default: break
-        }
-      }
-      if self.panel.isKeyWindow {
         if event.keyCode == 53 {
           if self.player.searching { self.player.searching = false } else { self.hide() }
           return nil
         }
-        if event.keyCode == 49 && !self.player.searching && !event.modifierFlags.contains(.option)
+        if event.keyCode == 49 && !self.player.searching && !event.isARepeat
           && !(self.panel.firstResponder is NSTextView)
         {
           if self.player.track == nil {
@@ -139,7 +103,7 @@ final class Orbit: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     show()
     #if ORBIT_TEST
-      DispatchQueue.main.async { self.runToggleTests() }
+      Task { @MainActor in await self.runToggleTests() }
     #endif
   }
   func installMenus() {
@@ -178,9 +142,6 @@ final class Orbit: NSObject, NSApplicationDelegate, NSWindowDelegate {
     if sender === browser { browser.orderOut(nil) } else { hide() }
     return false
   }
-  @objc func closeCurrent() {
-    if panel.isKeyWindow { hide() } else { browser.orderOut(nil) }
-  }
   @objc func toggle() {
     if NSApp.currentEvent?.type == .rightMouseUp
       || NSApp.currentEvent?.modifierFlags.contains(.control) == true
@@ -209,10 +170,6 @@ final class Orbit: NSObject, NSApplicationDelegate, NSWindowDelegate {
     player.miniVisible = false
     panel.orderOut(nil)
   }
-  func small() {
-    browser.orderOut(nil)
-    show()
-  }
   func large() {
     if !player.pinned { hide() }
     NSApp.activate(ignoringOtherApps: true)
@@ -223,6 +180,8 @@ final class Orbit: NSObject, NSApplicationDelegate, NSWindowDelegate {
     NSApp.appearance = NSAppearance(named: player.theme.light ? .aqua : .darkAqua)
     panel.appearance = NSApp.appearance
     browser.appearance = NSApp.appearance
+    browser.backgroundColor = NSColor(player.theme.base)
+    player.web.underPageBackgroundColor = browser.backgroundColor
   }
   func scroll(_ event: NSEvent) {
     guard event.momentumPhase.isEmpty else { return }
@@ -242,41 +201,25 @@ final class Orbit: NSObject, NSApplicationDelegate, NSWindowDelegate {
     flush = work
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: work)
   }
-  @objc func quickSearch() {
-    if !panel.isVisible || !panel.isKeyWindow { show() }
-    player.searching = true
-    player.focusRequest += 1
-  }
   @objc func quit() { NSApp.terminate(nil) }
-  @objc func toggleHalo() { player.reactive.toggle() }
   @objc func rate(_ sender: NSMenuItem) {
     if let track = sender.representedObject as? Track { player.rate(track) }
   }
-  @objc func palette(_ sender: NSMenuItem) {
-    if let theme = Theme(rawValue: sender.title) { player.theme = theme }
+  @objc func chooseTheme(_ sender: NSMenuItem) {
+    if let theme = sender.representedObject as? Theme { player.theme = theme }
   }
-  @objc func setDevice(_ sender: NSMenuItem) {
-    guard let device = sender.representedObject as? AudioDeviceID else { return }
-    if !Outputs.choose(device) {
-      let alert = NSAlert()
-      alert.messageText = "Couldn’t switch audio output"
-      alert.informativeText = "Check the device connection and try again."
-      alert.runModal()
-    }
-  }
-  @objc func soundSettings() { openSoundSettings() }
   func menuContents() -> NSMenu {
     let menu = NSMenu()
     menu.autoenablesItems = false
     @discardableResult func add(
-      _ text: String, _ selector: Selector, _ key: String = "", to parent: NSMenu? = nil
+      _ text: String, _ selector: Selector, to parent: NSMenu? = nil
     ) -> NSMenuItem {
-      let item = (parent ?? menu).addItem(withTitle: text, action: selector, keyEquivalent: key)
+      let item = (parent ?? menu).addItem(withTitle: text, action: selector, keyEquivalent: "")
       item.target = self
       return item
     }
     let liked = player.track?.liked == true
-    let like = add("Like Song", #selector(rate(_:)))
+    let like = add(liked ? "Unlike Song" : "Like Song", #selector(rate(_:)))
     like.toolTip =
       liked ? "Remove this song from your liked music" : "Add this song to your liked music"
     like.image = NSImage(
@@ -285,11 +228,11 @@ final class Orbit: NSObject, NSApplicationDelegate, NSWindowDelegate {
     like.isEnabled = player.track?.canLike == true && player.track?.ad == false
     like.representedObject = player.track
     menu.addItem(.separator())
-    add("Reactive Toroid", #selector(toggleHalo)).state = player.reactive ? .on : .off
-    let palettes = NSMenu(title: "Color Scheme")
-    palettes.autoenablesItems = false
+    let themes = NSMenu(title: "Color Scheme")
+    themes.autoenablesItems = false
     for preset in Theme.allCases {
-      let entry = add(preset.rawValue, #selector(palette(_:)), to: palettes)
+      let entry = add(preset.displayName, #selector(chooseTheme(_:)), to: themes)
+      entry.representedObject = preset
       entry.state = player.theme == preset ? .on : .off
       entry.image = NSImage(size: NSSize(width: 25, height: 14), flipped: false) { _ in
         let path = NSBezierPath(
@@ -298,20 +241,7 @@ final class Orbit: NSObject, NSApplicationDelegate, NSWindowDelegate {
         return true
       }
     }
-    menu.addItem(withTitle: "Color Scheme", action: nil, keyEquivalent: "").submenu = palettes
-    let outputs = NSMenu(title: "Audio Output")
-    outputs.autoenablesItems = false
-    let heading = NSMenuItem.sectionHeader(title: "Mac sound output")
-    outputs.addItem(heading)
-    let active = Outputs.current
-    for (device, name) in Outputs.list() {
-      let entry = add(name, #selector(setDevice(_:)), to: outputs)
-      entry.representedObject = device
-      entry.state = device == active ? .on : .off
-    }
-    outputs.addItem(.separator())
-    add("Sound Settings…", #selector(soundSettings), to: outputs)
-    menu.addItem(withTitle: "Audio Output", action: nil, keyEquivalent: "").submenu = outputs
+    menu.addItem(withTitle: "Color Scheme", action: nil, keyEquivalent: "").submenu = themes
     menu.addItem(.separator())
     add("Quit", #selector(quit))
     return menu

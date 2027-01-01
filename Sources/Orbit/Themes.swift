@@ -3,15 +3,36 @@ import QuartzCore
 import SwiftUI
 
 enum Theme: String, CaseIterable {
-  case cosmic = "Cosmic Purple"
-  case earth = "Earthly Green"
-  case obsidian = "Obsidian Dark"
-  case frost = "Frosted Light"
+  case cosmic = "cosmic"
+  case earth = "earth"
+  case obsidian = "obsidian"
+  case frost = "frost"
+
+  var displayName: String {
+    switch self {
+    case .cosmic: return "Cosmic Purple"
+    case .earth: return "Earthly Green"
+    case .obsidian: return "Obsidian Dark"
+    case .frost: return "Frosted Light"
+    }
+  }
+
+  static func saved(in defaults: UserDefaults) -> Theme {
+    if let id = defaults.string(forKey: "themeID"), let theme = Theme(rawValue: id) { return theme }
+    // These 1.3 preference values must stay fixed even if the labels change.
+    let legacy: [String: Theme] = [
+      "Cosmic Purple": .cosmic, "Earthly Green": .earth,
+      "Obsidian Dark": .obsidian, "Frosted Light": .frost,
+    ]
+    let theme = legacy[defaults.string(forKey: "palette") ?? ""] ?? .cosmic
+    defaults.set(theme.rawValue, forKey: "themeID")
+    return theme
+  }
   var light: Bool { self == .frost }
   var text: Color { light ? Color(rgb: 0x15243D) : .white }
   var muted: Color {
     switch self {
-    case .cosmic: return Color(red: 0.71, green: 0.69, blue: 0.83)
+    case .cosmic: return Color(rgb: 0xB5B0D4)
     case .earth: return Color(rgb: 0xB3DCD7)
     case .obsidian: return Color(rgb: 0xD1CCCA)
     case .frost: return Color(rgb: 0x425978)
@@ -19,21 +40,18 @@ enum Theme: String, CaseIterable {
   }
   var accent: Color {
     switch self {
-    case .cosmic: return Color(red: 0.73, green: 0.64, blue: 1)
-    case .earth: return Color(rgb: 0x5AECBC)
-    case .obsidian: return Color(rgb: 0xFFAB58)
-    case .frost: return Color(rgb: 0x3259D0)
+    case .cosmic: return Color(rgb: 0xCE9EF2)
+    case .earth: return Color(rgb: 0x4EE2C1)
+    case .obsidian: return Color(rgb: 0xF7B246)
+    case .frost: return Color(rgb: 0x306CE2)
     }
   }
   var stops: [Color] {
     switch self {
-    case .cosmic:
-      return [
-        Color(red: 0.48, green: 0.69, blue: 1), accent, Color(red: 1, green: 0.58, blue: 0.84),
-      ]
+    case .cosmic: return [0x8EE8FF, 0x7AB0FF, 0xBAA3FF, 0xFF94D6].map { Color(rgb: $0) }
     case .earth: return [0x9ADDFF, 0x428AFF, 0x17DDD4, 0x5CEE93].map { Color(rgb: $0) }
-    case .obsidian: return [0xFF4149, 0xFF822C, 0xFFD753].map { Color(rgb: $0) }
-    case .frost: return [0x00A4BB, 0x217DE7, 0x5645D5].map { Color(rgb: $0) }
+    case .obsidian: return [0xE02535, 0xFF6230, 0xFF9E30, 0xFFE07A].map { Color(rgb: $0) }
+    case .frost: return [0x00A878, 0x00A4BB, 0x217DE7, 0x5645D5].map { Color(rgb: $0) }
     }
   }
   var beam: LinearGradient {
@@ -41,7 +59,7 @@ enum Theme: String, CaseIterable {
   }
   var base: Color {
     switch self {
-    case .cosmic: return Color(red: 0.05, green: 0.044, blue: 0.092)
+    case .cosmic: return Color(rgb: 0x0D0B17)
     case .earth: return Color(rgb: 0x041718)
     case .obsidian: return Color(rgb: 0x09090B)
     case .frost: return Color(rgb: 0xF7F9FF)
@@ -49,7 +67,7 @@ enum Theme: String, CaseIterable {
   }
   var glow: Color {
     switch self {
-    case .cosmic: return Color(red: 0.18, green: 0.12, blue: 0.34)
+    case .cosmic: return Color(rgb: 0x2E1F57)
     case .earth: return Color(rgb: 0x0D423D)
     case .obsidian: return Color(rgb: 0x262629)
     case .frost: return Color(rgb: 0xDAEDFF)
@@ -65,14 +83,12 @@ extension Color {
 }
 
 struct Toroid: NSViewRepresentable {
-  let player: Player
   var active: Bool
   var theme: Theme
   func makeNSView(context: Context) -> HaloView {
-    HaloView(frame: NSRect(x: 0, y: 0, width: 360, height: 222))
+    HaloView(frame: NSRect(x: 0, y: 0, width: Mini.side, height: Mini.toroidHeight))
   }
   func updateNSView(_ view: HaloView, context: Context) {
-    player.halo = view
     view.configure(theme, active)
   }
   static func dismantleNSView(_ view: HaloView, coordinator: ()) { view.stop() }
@@ -83,10 +99,11 @@ final class HaloView: NSView {
   private let ring = CAGradientLayer()
   private static let mesh: CGImage = {
     let ctx = CGContext(
-      data: nil, width: 1080, height: 666, bitsPerComponent: 8, bytesPerRow: 0,
+      data: nil, width: Int(Mini.side * 3), height: Int(Mini.toroidHeight * 3), bitsPerComponent: 8,
+      bytesPerRow: 0,
       space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     ctx.scaleBy(x: 3, y: 3)
-    ctx.translateBy(x: 180, y: 111)
+    ctx.translateBy(x: Mini.side / 2, y: Mini.toroidHeight / 2)
     for i in 0..<112 {
       let t = Double(i) * Double.pi / 56
       let path = CGMutablePath()
@@ -107,7 +124,9 @@ final class HaloView: NSView {
     return ctx.makeImage()!
   }()
   private var theme: Theme?
-  private(set) var animating = false
+  var animating: Bool {
+    ring.animation(forKey: "transform.scale") != nil && ring.animation(forKey: "opacity") != nil
+  }
   override init(frame: NSRect) {
     super.init(frame: frame)
     wantsLayer = true
@@ -133,7 +152,6 @@ final class HaloView: NSView {
   }
   func stop() {
     ring.removeAllAnimations()
-    animating = false
   }
   func configure(_ new: Theme, _ active: Bool) {
     if new != theme {
@@ -143,12 +161,11 @@ final class HaloView: NSView {
       ring.colors = new.stops.map { NSColor($0).cgColor }
       CATransaction.commit()
     }
-    guard active != animating else { return }
     guard active else {
       stop()
       return
     }
-    animating = true
+    guard !animating else { return }
     for (key, values) in [
       ("transform.scale", [0.978, 1.055, 1.018, 1.045, 0.978]),
       ("opacity", [0.27, 0.54, 0.39, 0.44, 0.27]),

@@ -72,6 +72,8 @@ struct Rail: View {
 }
 struct Mini: View {
   static let side: CGFloat = 360
+  static let coverSide: CGFloat = 212
+  static let toroidHeight: CGFloat = 222
   @ObservedObject var player: Player
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
   private var theme: Theme { player.theme }
@@ -101,7 +103,6 @@ struct Mini: View {
             .textFieldStyle(.plain).font(.system(size: 14)).focused($focused)
             .onSubmit { search() }.accessibilityLabel("Search YouTube Music")
             .onAppear { DispatchQueue.main.async { focused = true } }
-            .onChange(of: player.focusRequest) { _, _ in focused = true }
           Glyph("xmark.circle.fill", "Close search", 15) {
             player.searching = false
             query = ""
@@ -175,10 +176,11 @@ struct Mini: View {
       player.control("toggle")
     } label: {
       ZStack {
-        if let img = player.cover {
-          Image(nsImage: img).resizable().scaledToFill().frame(width: 212, height: 212)
+        if let img = player.cover?.image {
+          Image(nsImage: img).resizable().scaledToFill().frame(
+            width: Self.coverSide, height: Self.coverSide)
         } else {
-          nebulaArt(300, 212)
+          nebulaArt(300, Self.coverSide)
         }
         if !item.playing || overCover {
           RadialGradient(
@@ -194,12 +196,20 @@ struct Mini: View {
             .overlay(Circle().strokeBorder(.white.opacity(0.24)))
         }
       }
-      .frame(width: 212, height: 212)
+      .frame(width: Self.coverSide, height: Self.coverSide)
       .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
       .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(.white.opacity(0.18)))
       .contentShape(Rectangle())
       .shadow(color: .black.opacity(0.38), radius: 12, y: 6)
       .animation(.easeOut(duration: 0.14), value: overCover)
+    }.background {
+      GeometryReader { geometry in
+        Color.clear.onChange(of: geometry.frame(in: .named("mini")), initial: true) { _, rect in
+          // NSEvent uses a bottom-left origin. SwiftUI places zero at the top.
+          player.artworkFrame = CGRect(
+            x: rect.minX, y: Self.side - rect.maxY, width: rect.width, height: rect.height)
+        }
+      }
     }.buttonStyle(.plain).help(item.playing ? "Pause" : "Play")
       .accessibilityLabel(item.playing ? "Pause" : "Play").onHover { overCover = $0 }
   }
@@ -216,12 +226,12 @@ struct Mini: View {
         Glyph("forward.end.fill", "Next song", 20) { player.control("next") }.disabled(item.ad)
           .opacity(item.ad ? 0.35 : 1)
       }.background {
-        if player.reactive && player.cover != nil {
+        if player.cover != nil {
           Toroid(
-            player: player, active: player.miniVisible && item.playing && !reduceMotion,
+            active: player.miniVisible && item.playing && !reduceMotion,
             theme: theme
           )
-          .frame(width: 360, height: 222).allowsHitTesting(false)
+          .frame(width: Self.side, height: Self.toroidHeight).allowsHitTesting(false)
         }
       }
       Spacer(minLength: 6)
@@ -262,16 +272,17 @@ struct Mini: View {
       if let item = player.track { playing(item) } else { welcome }
     }.padding(.horizontal, 17).padding(.top, 9).padding(.bottom, 13)
       .frame(width: Self.side, height: Self.side)
+      .coordinateSpace(name: "mini")
       .background {
         ZStack {
           ink
           RadialGradient(
             colors: [theme.glow, ink], center: UnitPoint(x: 0.45, y: 0.25), startRadius: 5,
             endRadius: 295)
-          if let img = player.cover {
+          if let img = player.cover?.backdrop {
             Image(nsImage: img).resizable().scaledToFill().frame(
               width: Self.side, height: Self.side
-            ).blur(radius: 46).opacity(theme == .cosmic ? 0.39 : (theme.light ? 0.15 : 0.22))
+            ).opacity(theme == .cosmic ? 0.39 : (theme.light ? 0.15 : 0.22))
               .mask(
                 LinearGradient(
                   colors: [.white, .white, .clear], startPoint: .top, endPoint: .bottom))
@@ -305,7 +316,7 @@ struct Browser: View {
           Text("Couldn’t load YouTube Music").font(.title2.bold())
           Text(error).foregroundStyle(mist).frame(maxWidth: 460).multilineTextAlignment(.center)
           HStack {
-            Button("Try again") { player.reload() }.keyboardShortcut(.defaultAction)
+            Button("Try again") { player.reload() }
             Button("Music home") { player.browse("") }
           }
         }.frame(maxWidth: .infinity, maxHeight: .infinity).background(ink)

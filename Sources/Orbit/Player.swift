@@ -15,44 +15,36 @@ final class PlaybackListener: NSObject, WKScriptMessageHandler {
     _ controller: WKUserContentController, didReceive message: WKScriptMessage
   ) {
     guard message.frameInfo.isMainFrame,
-      message.frameInfo.securityOrigin.host == "music.youtube.com"
+      message.frameInfo.securityOrigin.host == MusicSite.host,
+      message.frameInfo.securityOrigin.protocol == "https"
     else { return }
     player?.refresh()
   }
 }
 
 final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
-  static let home = URL(string: "https://music.youtube.com/")!
   let web: WKWebView
-  weak var halo: HaloView?
+  private var isOnMusic: Bool { MusicSite.secureHost(web.url) == MusicSite.host }
+  private var signInHosts = Set<String>()
+  var artworkFrame: CGRect = .zero
   var stateChanged: ((Bool) -> Void)?
   var themeChanged: (() -> Void)?
-  @Published var theme =
-    Theme(rawValue: UserDefaults.standard.string(forKey: "palette") ?? "") ?? .cosmic
-  {
+  @Published var theme = Theme.saved(in: .standard) {
     didSet {
-      UserDefaults.standard.set(theme.rawValue, forKey: "palette")
+      UserDefaults.standard.set(theme.rawValue, forKey: "themeID")
       themeChanged?()
     }
   }
-  @Published var reactive = UserDefaults.standard.object(forKey: "toroid") as? Bool ?? true {
-    didSet {
-      if !reactive { halo?.stop() }
-      UserDefaults.standard.set(reactive, forKey: "toroid")
-    }
-  }
-  @Published var focusRequest = 0
   @Published var track: Track? {
     didSet {
       if oldValue?.playing != track?.playing {
         let active = track?.playing == true
-        if !active { halo?.stop() }
         stateChanged?(active)
         schedule()
       }
     }
   }
-  @Published var cover: NSImage?
+  @Published var cover: Artwork?
   @Published var error: String?
   @Published var loading = false
   @Published var pinned = false
@@ -62,20 +54,27 @@ final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
   @Published var miniVisible = false {
     didSet {
       schedule()
-      if miniVisible { refresh() } else { halo?.stop() }
+      // Keep hidden WebKit responsive to visible controls, but permit
+      // throttling when the mini player is tucked away.
+      web.configuration.preferences.inactiveSchedulingPolicy = miniVisible ? .none : .throttle
+      if miniVisible { refresh() }
     }
   }
-  var polling: Bool { timer?.isValid == true }
+  #if ORBIT_TEST
+    var polling: Bool { timer?.isValid == true }
+  #endif
   private var needsRefresh = false
   private var timer: Timer?
   private var observers = [NSKeyValueObservation]()
   private var busy = false
+  private var artworkRequest = UUID()
   private var currentArt = ""
   private var imageTask: URLSessionDataTask?
-  private let images = URLSession(configuration: .ephemeral)
+  private let images: URLSession
   private var messageExpiry: DispatchWorkItem?
 
-  override init() {
+  init(images: URLSession = URLSession(configuration: .ephemeral)) {
+    self.images = images
     let config = WKWebViewConfiguration()
     config.websiteDataStore = .default()
     // Standalone WKWebView omits the Safari version tokens required by Music.
@@ -85,7 +84,7 @@ final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
     config.applicationNameForUserAgent = "Version/\(version) Safari/605.1.15"
     config.mediaTypesRequiringUserActionForPlayback = []
     config.preferences.isElementFullscreenEnabled = true
-    config.preferences.inactiveSchedulingPolicy = .throttle
+    config.preferences.inactiveSchedulingPolicy = .none
     let url = Bundle.main.url(forResource: "Player", withExtension: "js")!
     let script = try! String(contentsOf: url, encoding: .utf8)
     config.userContentController.addUserScript(
@@ -100,7 +99,6 @@ final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
     web.navigationDelegate = self
     web.uiDelegate = self
     web.allowsBackForwardNavigationGestures = true
-    web.underPageBackgroundColor = .black
     observers = [
       web.observe(\.isLoading, options: [.new]) { [weak self] w, _ in self?.loading = w.isLoading }
     ]
@@ -108,9 +106,9 @@ final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
   func browse(_ path: String? = nil) {
     openWindow?()
     if let path = path {
-      load(Player.home.appendingPathComponent(path))
+      load(MusicSite.home.appendingPathComponent(path))
     } else if web.url == nil {
-      load(Player.home)
+      load(MusicSite.home)
     } else if error != nil {
       reload()
     }
@@ -121,21 +119,8 @@ final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
       browse()
       return
     }
-    if let link = URLComponents(string: query), link.scheme == "https",
-      link.host == "music.youtube.com",
-      link.user == nil, link.password == nil, link.port == nil, link.path == "/watch",
-      let url = link.url, link.queryItems?.contains(where: { $0.name == "v" }) == true
-    {
-      openWindow?()
-      load(url)
-      return
-    }
-    var c = URLComponents(
-      url: Player.home.appendingPathComponent("search"), resolvingAgainstBaseURL: false)!
-    c.queryItems = [URLQueryItem(name: "q", value: query)]
-    c.percentEncodedQuery = c.percentEncodedQuery?.replacingOccurrences(of: "+", with: "%2B")
-    let target = c.url!
-    guard let current = track, web.url?.host == "music.youtube.com" else {
+    let target = MusicSite.searchURL(query)
+    guard target.path == "/search", let current = track, isOnMusic else {
       openWindow?()
       load(target)
       return
@@ -151,22 +136,31 @@ final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
   }
   private func navigateSearch(_ url: URL, _ query: String) {
     openWindow?()
+    guard isOnMusic else { return }
     let origin = web.url
     // Dispatch the same navigation request as the music site's search list.
     // Avoid a document reload so playback and the queue survive.
     let script = """
-      const app=document.querySelector('ytmusic-app');
+      const app = document.querySelector('ytmusic-app');
       if (!app) return false;
-      const endpoint={searchEndpoint:{query},commandMetadata:{webCommandMetadata:{
-          url:'/search?q='+encodeURIComponent(query),webPageType:'WEB_PAGE_TYPE_SEARCH'
-      }}};
-      app.dispatchEvent(new CustomEvent('yt-navigate',{bubbles:true,composed:true,detail:{endpoint}}));
+      const endpoint = {
+        searchEndpoint: { query },
+        commandMetadata: {
+          webCommandMetadata: {
+            url: '/search?q=' + encodeURIComponent(query),
+            webPageType: 'WEB_PAGE_TYPE_SEARCH'
+          }
+        }
+      };
+      app.dispatchEvent(new CustomEvent('yt-navigate', {
+        bubbles: true, composed: true, detail: { endpoint }
+      }));
       return true;
       """
     web.callAsyncJavaScript(script, arguments: ["query": query], in: nil, in: .page) {
       [weak self] _ in
       DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
-        guard let self = self, let current = self.web.url, current.host == "music.youtube.com"
+        guard let self = self, let current = self.web.url, self.isOnMusic
         else { return }
         let currentQuery = URLComponents(url: current, resolvingAgainstBaseURL: false)?.queryItems?
           .first(where: { $0.name == "q" })?.value
@@ -176,25 +170,14 @@ final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
           return
         }
         guard current == origin else { return }
-        let fallback = """
-          const input=document.querySelector('ytmusic-search-box input, input#input');
-          if (!input) return false;
-          input.focus();
-          input.value=query;
-          input.dispatchEvent(new Event('input',{bubbles:true,composed:true}));
-          return true;
-          """
-        self.web.callAsyncJavaScript(
-          fallback, arguments: ["query": query], in: nil, in: .defaultClient
-        ) { [weak self] result in
-          if case .success(let ok) = result, ok as? Bool == true { return }
-          self?.load(url)
-        }
+        // A filled search box alone does not submit the search. If the
+        // internal navigation event stopped working, open the results URL.
+        self.load(url)
       }
     }
   }
   func openTrack(artist: Bool) {
-    guard let item = track, !item.ad, web.url?.host == "music.youtube.com" else {
+    guard let item = track, !item.ad, isOnMusic else {
       browse()
       return
     }
@@ -242,16 +225,19 @@ final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
     }
   }
   private func ensureSongPage(_ item: Track) {
-    guard web.url?.host == "music.youtube.com", web.url?.path != "/watch",
+    guard isOnMusic, web.url?.path != "/watch",
       track?.title == item.title
     else { return }
     let script = "document.querySelector('#movie_player')?.getVideoData?.()?.video_id"
     web.evaluateJavaScript(script) { [weak self] result, _ in
-      guard let self = self, self.web.url?.host == "music.youtube.com" else { return }
+      guard let self = self, self.isOnMusic else { return }
       if let id = result as? String,
         id.range(of: "^[a-zA-Z0-9_-]{11}$", options: .regularExpression) != nil
       {
-        self.load(URL(string: "https://music.youtube.com/watch?v=\(id)")!)
+        self.load(
+          MusicSite.home.appendingPathComponent("watch").appending(queryItems: [
+            URLQueryItem(name: "v", value: id)
+          ]))
       } else {
         self.search(item.title + " " + item.artist)
       }
@@ -263,7 +249,7 @@ final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
   }
   func reload() {
     error = nil
-    if web.url != nil { web.reload() } else { load(Player.home) }
+    if web.url != nil { web.reload() } else { load(MusicSite.home) }
   }
   func webView(
     _ webView: WKWebView, decidePolicyFor action: WKNavigationAction,
@@ -273,27 +259,45 @@ final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
       decisionHandler(.allow)
       return
     }
-    let host = url.host?.lowercased() ?? ""
-    let trusted = [
-      "music.youtube.com", "www.youtube.com", "youtube.com", "consent.youtube.com",
-      "accounts.google.com", "accounts.youtube.com", "consent.google.com", "gds.google.com",
-    ].contains(host)
-    if url.scheme == "https", trusted {
-      if action.targetFrame == nil {
+    let destination = MusicSite.destination(
+      url, from: webView.url, approved: signInHosts,
+      link: action.navigationType == .linkActivated)
+    switch destination {
+    case .trusted: break
+    case .external:
+      decisionHandler(.cancel)
+      NSWorkspace.shared.open(url)
+      return
+    case .blocked:
+      decisionHandler(.cancel)
+      error =
+        "Orbit blocked a redirect to " + (url.host ?? "an unsupported address")
+        + ". Return to Music home or check your sign-in provider."
+      return
+    case .confirm(let host):
+      let prompt = NSAlert()
+      prompt.messageText = "Continue sign-in on " + host + "?"
+      prompt.informativeText =
+        "Only continue if you recognize this address as your sign-in provider. Orbit will allow this site until you return to YouTube Music."
+      prompt.addButton(withTitle: "Cancel")
+      prompt.addButton(withTitle: "Continue")
+      guard prompt.runModal() == .alertSecondButtonReturn else {
         decisionHandler(.cancel)
-        webView.load(action.request)
+        error = "Sign-in was canceled. Return to Music home to continue."
         return
       }
-      decisionHandler(.allow)
-    } else {
+      signInHosts.insert(host)
+    }
+    if action.targetFrame == nil {
       decisionHandler(.cancel)
-      if action.navigationType == .linkActivated, ["https", "http"].contains(url.scheme ?? "") {
-        NSWorkspace.shared.open(url)
-      }
+      webView.load(action.request)
+    } else {
+      decisionHandler(.allow)
     }
   }
   func webView(_ w: WKWebView, didStartProvisionalNavigation nav: WKNavigation!) { error = nil }
   func webView(_ w: WKWebView, didCommit nav: WKNavigation!) {
+    if MusicSite.endsSignIn(w.url) { signInHosts.removeAll() }
     track = nil
     artwork("")
   }
@@ -312,21 +316,23 @@ final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
     }
   }
   func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+    signInHosts.removeAll()
     track = nil
+    artwork("")
     busy = false
     error = "The music page stopped responding."
   }
   func schedule() {
     timer?.invalidate()
     timer = nil
-    guard track?.playing == true, miniVisible, web.url?.host == "music.youtube.com" else { return }
+    guard track?.playing == true, miniVisible, isOnMusic else { return }
     let t = Timer(timeInterval: 0.6, repeats: true) { [weak self] _ in self?.refresh() }
     t.tolerance = 0.1
     RunLoop.main.add(t, forMode: .common)
     timer = t
   }
   func refresh() {
-    guard web.url?.host == "music.youtube.com" else { return }
+    guard isOnMusic else { return }
     if busy {
       needsRefresh = true
       return
@@ -342,7 +348,7 @@ final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
           self.refresh()
         }
       }
-      guard case .success(let obj) = result else { return }
+      guard self.isOnMusic, case .success(let obj) = result else { return }
       var item: Track?
       if let dict = obj as? [String: Any],
         let data = try? JSONSerialization.data(withJSONObject: dict)
@@ -357,29 +363,45 @@ final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
     guard currentArt != src else { return }
     currentArt = src
     imageTask?.cancel()
-    cover = nil
-    guard let url = URL(string: src), url.scheme == "https", let host = url.host,
+    imageTask = nil
+    guard let url = URL(string: src), let host = MusicSite.secureHost(url),
       host.hasSuffix(".googleusercontent.com") || host.hasSuffix(".ytimg.com")
         || host.hasSuffix(".ggpht.com")
-    else { return }
-    imageTask = images.dataTask(with: url) { [weak self] data, response, _ in
-      guard let data = data, data.count < 12_000_000,
-        response?.mimeType?.hasPrefix("image/") == true
-      else { return }
+    else {
+      cover = nil
+      return
+    }
+    // Preserve the last cover while loading, and ignore stale completions
+    // even for A -> B -> A skips where the URL alone is ambiguous.
+    let request = UUID()
+    artworkRequest = request
+    imageTask = images.dataTask(with: url) { [weak self] data, response, error in
+      let result: Artwork?
+      if error == nil, let data, let http = response as? HTTPURLResponse,
+        (200..<300).contains(http.statusCode), http.mimeType?.hasPrefix("image/") == true
+      {
+        result = Artwork(data: data)
+      } else {
+        result = nil
+      }
       DispatchQueue.main.async {
-        if self?.currentArt == src { self?.cover = NSImage(data: data) }
+        guard let self, self.artworkRequest == request, self.currentArt == src else { return }
+        self.cover = result
+        self.imageTask = nil
       }
     }
     imageTask?.resume()
   }
   func rate(_ expected: Track) {
-    guard let current = track, current.title == expected.title, current.artist == expected.artist,
+    guard isOnMusic, let current = track, current.title == expected.title,
+      current.artist == expected.artist,
       current.canLike, !current.ad
     else { return }
     let action = expected.liked ? "unlike" : "like"
     web.callAsyncJavaScript(
-      "return globalThis.orbit?.control(action, title) ?? false",
-      arguments: ["action": action, "title": expected.title], in: nil, in: .defaultClient
+      "return globalThis.orbit?.control(action, title, artist) ?? false",
+      arguments: ["action": action, "title": expected.title, "artist": expected.artist], in: nil,
+      in: .defaultClient
     ) { [weak self] result in
       if case .success(let ok) = result, ok as? Bool == true {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in self?.refresh() }
@@ -396,31 +418,39 @@ final class Player: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelega
     }
   }
   func adjustVolume(_ amount: Double) {
-    guard track != nil, web.url?.host == "music.youtube.com" else { return }
+    guard track != nil, isOnMusic else { return }
     let script = """
-      const p=document.querySelector('#movie_player');
-      const v=document.querySelector('video.html5-main-video,video,audio');
-      if (!v) return;
-      const level=Math.round(Math.min(100,Math.max(0,(p?.getVolume?.() ?? v.volume*100)+delta)));
-      if (p?.setVolume) {
-          p.setVolume(level);
-          if (level>0 && delta>0) p.unMute?.();
-      } else {
-          v.volume=level/100;
-          if (level>0 && delta>0) v.muted=false;
-      }
+      const p = document.querySelector('#movie_player');
+      if (!p?.getVolume || !p?.setVolume) return null;
+      const level = Math.round(Math.min(100, Math.max(0, p.getVolume() + delta)));
+      p.setVolume(level);
+      if (level > 0 && delta > 0) p.unMute?.();
       return level;
       """
     web.callAsyncJavaScript(script, arguments: ["delta": amount], in: nil, in: .page) {
       [weak self] result in
-      if case .success(let number) = result, let percent = number as? Int, self?.miniVisible == true
-      {
-        self?.message("Volume  \(percent)%", duration: 0.85)
+      guard let self, self.isOnMusic else { return }
+      if case .success(let number) = result, let percent = number as? Int {
+        self.showVolume(percent)
+      } else {
+        // The page API is optional. The isolated bridge shares media()
+        // with the playback snapshot and the transport controls.
+        self.web.callAsyncJavaScript(
+          "return globalThis.orbit?.volume(delta)",
+          arguments: ["delta": amount], in: nil, in: .defaultClient
+        ) { [weak self] result in
+          if case .success(let number) = result, let percent = number as? Int {
+            self?.showVolume(percent)
+          }
+        }
       }
     }
   }
+  private func showVolume(_ percent: Int) {
+    if miniVisible { message("Volume  \(percent)%", duration: 0.85) }
+  }
   func control(_ name: String, _ value: Double = 0) {
-    guard track != nil, value.isFinite else { return }
+    guard isOnMusic, track != nil, value.isFinite else { return }
     web.callAsyncJavaScript(
       "return globalThis.orbit?.control(action, value) ?? false",
       arguments: ["action": name, "value": value], in: nil, in: .defaultClient
